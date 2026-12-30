@@ -1,0 +1,71 @@
+# CrunchFlow with GNU compilers and PETSc 3.26.2 (the recommended default configuration).
+#
+# Builds natively on both arm64 (e.g. Apple Silicon via Docker/Podman) and amd64 Linux hosts: the Ubuntu base
+# image is a multi-platform index and no CPU-specific flags are used.
+#
+# PETSc is configured as in .github/workflows/crunchtope-ci.yml and docs/installation/LinuxUnix_Installation.md
+# (section 4A), except that -march=native is omitted: an image is usually run on machines other than the one that
+# built it (see "For binaries intended for distribution" in the installation guide). Set CPU_TARGET to opt in, e.g.
+#   --build-arg CPU_TARGET=-march=native        (build and run on the same machine)
+#   --build-arg CPU_TARGET=-march=x86-64-v3     (amd64 hosts with AVX2)
+#
+# Build:  docker build -f Containers/Containerfile-gnu -t crunchtope:gnu .
+#         (optionally --build-arg CRUNCHTOPE_REF=<branch, tag or commit>)
+# Run:    docker run --rm -it -v "$PWD":/work -w /work crunchtope:gnu CrunchTope
+
+# ubuntu:24.04 (CI's runner OS), pinned by its multi-platform index digest (includes linux/amd64 and linux/arm64).
+ARG BASE_IMAGE=ubuntu:24.04@sha256:ac3a3d13e90c660a1cb3e89ec695533399f7378dc1ae5fbdc28eb5781d561594
+FROM ${BASE_IMAGE}
+
+ARG PETSC_VERSION=3.26.2
+ARG PETSC_COMMIT=4320f2abd212174302d14483d9ae302f92f2846d
+ARG CRUNCHTOPE_REPO=https://github.com/CISteefel/CrunchTope.git
+ARG CRUNCHTOPE_REF=master
+ARG CPU_TARGET=
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential gfortran git python3 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# add crunch_user
+RUN useradd -ms /bin/bash crunch_user
+
+# Switch to crunch_user
+USER crunch_user
+
+# Change the Working Directory
+WORKDIR /home/crunch_user
+
+# PETSc install
+ENV PETSC_DIR=/home/crunch_user/petsc-3.26.2 PETSC_ARCH=nompi-gnu-opt
+RUN git clone --branch "v${PETSC_VERSION}" --depth 1 https://gitlab.com/petsc/petsc.git "$PETSC_DIR" && \
+    cd "$PETSC_DIR" && test "$(git rev-parse HEAD)" = "$PETSC_COMMIT" && \
+    python3 ./configure \
+      PETSC_ARCH="$PETSC_ARCH" \
+      --with-cc=gcc \
+      --with-cxx=g++ \
+      --with-fc=gfortran \
+      --with-mpi=0 \
+      --with-debugging=0 \
+      --with-shared-libraries=0 \
+      --with-scalar-type=real \
+      --with-precision=double \
+      --with-64-bit-indices=0 \
+      --download-fblaslapack=1 \
+      --with-x=0 \
+      COPTFLAGS="-O3 ${CPU_TARGET}" \
+      CXXOPTFLAGS="-O3 ${CPU_TARGET}" \
+      FOPTFLAGS="-O3 ${CPU_TARGET}" && \
+    make PETSC_DIR="$PETSC_DIR" PETSC_ARCH="$PETSC_ARCH" all && \
+    make PETSC_DIR="$PETSC_DIR" PETSC_ARCH="$PETSC_ARCH" check
+
+# CrunchTope install: Makefile_gfortran as in CI, with only -march=native replaced by CPU_TARGET
+# (all other flags, e.g. -ffree-line-length-none -finit-local-zero, are kept). Serial make respects module order.
+RUN git clone "$CRUNCHTOPE_REPO" crunchtope && cd crunchtope && git checkout "$CRUNCHTOPE_REF" && \
+    cd Source && sed "s/-march=native/${CPU_TARGET}/" Makefile_gfortran > Makefile && \
+    make && test -x CrunchTope
+
+ENV PATH=/home/crunch_user/crunchtope/Source:$PATH OMP_NUM_THREADS=1
+
+WORKDIR /home/crunch_user

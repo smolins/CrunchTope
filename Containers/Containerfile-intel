@@ -1,4 +1,33 @@
-FROM docker.io/intel/hpckit
+# CrunchFlow with Intel oneAPI compilers (ifx/icx/icpx) and PETSc 3.26.2. amd64 (x86-64) hosts only.
+#
+# PETSc is configured as in docs/installation/LinuxUnix_Installation.md, section 5B (Intel oneAPI without MKL, using
+# PETSc's downloaded Fortran BLAS/LAPACK). PETSc >= 3.24 requires Intel Fortran to use C-compatible logicals, so
+# -fpscomp logicals is passed to PETSc here and is kept from Makefile_oneAPI for CrunchFlow.
+#
+# -xHost is omitted (from PETSc's flags and from Makefile_oneAPI): an image is usually run on machines other than the
+# one that built it. Set CPU_TARGET to opt in, e.g.
+#   --build-arg CPU_TARGET=-xHost               (build and run on the same machine)
+#   --build-arg CPU_TARGET=-march=core-avx2     (hosts with AVX2)
+#
+# Build:  docker build -f Containers/Containerfile-intel -t crunchtope:intel .
+#         (optionally --build-arg CRUNCHTOPE_REF=<branch, tag or commit> or --build-arg INTEL_BASE=<image>)
+# Run:    docker run --rm -it -v "$PWD":/work -w /work crunchtope:intel CrunchTope
+
+# Intel oneAPI Toolkit 2026.2.0 (the version cited in docs/installation/LinuxUnix_Installation.md), official image
+# intel/oneapi-toolkit:2026.2.0-devel-ubuntu24.04 pinned by digest. intel/oneapi-hpckit is deprecated by Intel.
+ARG INTEL_BASE=intel/oneapi-toolkit@sha256:299d2ec0f5f376ccdf2c6eb981aa6db7ce332d089be7a529b6d9f023d06a53f5
+FROM ${INTEL_BASE}
+SHELL ["/bin/bash", "-c"]
+
+ARG PETSC_VERSION=3.26.2
+ARG PETSC_COMMIT=4320f2abd212174302d14483d9ae302f92f2846d
+ARG CRUNCHTOPE_REPO=https://github.com/CISteefel/CrunchTope.git
+ARG CRUNCHTOPE_REF=master
+ARG CPU_TARGET=
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends make git python3 ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
 # add crunch_user
 RUN useradd -ms /bin/bash crunch_user
@@ -10,20 +39,40 @@ USER crunch_user
 WORKDIR /home/crunch_user
 
 # PETSc install
-RUN git clone https://gitlab.com/petsc/petsc.git petsc
-WORKDIR /home/crunch_user/petsc
-RUN git checkout v3.21.6
-ARG PETSC_DIR=/home/crunch_user/petsc
-ARG PETSC_ARCH=intel-opt
-RUN ./configure --with-cc=icx --with-cxx=icpx --with-fc=ifx --with-debugging=0 --with-shared-libraries=0 --with-blas-lapack-dir=/opt/intel/oneapi/mkl/2024.0/lib --with-x=0 LIBS=-lstdc++ --with-c2html=0 --with-cxx-dialect=C++11 --with-mpi=0
-RUN make $PETSC_DIR $PETSC_ARCH all
-RUN make $PETSC_DIR $PETSC_ARCH check
+ENV PETSC_DIR=/home/crunch_user/petsc-3.26.2 PETSC_ARCH=nompi-oneapi-opt
+RUN source /opt/intel/oneapi/setvars.sh --force && \
+    git clone --branch "v${PETSC_VERSION}" --depth 1 https://gitlab.com/petsc/petsc.git "$PETSC_DIR" && \
+    cd "$PETSC_DIR" && test "$(git rev-parse HEAD)" = "$PETSC_COMMIT" && \
+    python3 ./configure \
+      PETSC_ARCH="$PETSC_ARCH" \
+      --with-cc=icx \
+      --with-cxx=icpx \
+      --with-fc=ifx \
+      --with-mpi=0 \
+      --with-debugging=0 \
+      --with-shared-libraries=0 \
+      --with-scalar-type=real \
+      --with-precision=double \
+      --with-64-bit-indices=0 \
+      --download-fblaslapack=1 \
+      --with-x=0 \
+      COPTFLAGS="-O3 ${CPU_TARGET}" \
+      CXXOPTFLAGS="-O3 ${CPU_TARGET}" \
+      FOPTFLAGS="-O3 ${CPU_TARGET} -fpscomp logicals" && \
+    make PETSC_DIR="$PETSC_DIR" PETSC_ARCH="$PETSC_ARCH" all && \
+    make PETSC_DIR="$PETSC_DIR" PETSC_ARCH="$PETSC_ARCH" check
+
+# CrunchTope install: Makefile_oneAPI with only -xHost replaced by CPU_TARGET (-fpscomp logicals and the warning
+# options are kept). Serial make respects Fortran module order.
+RUN source /opt/intel/oneapi/setvars.sh --force && \
+    git clone "$CRUNCHTOPE_REPO" crunchtope && cd crunchtope && git checkout "$CRUNCHTOPE_REF" && \
+    cd Source && grep -q -- '-fpscomp logicals' Makefile_oneAPI && \
+    sed "s/-xHost/${CPU_TARGET}/" Makefile_oneAPI > Makefile && \
+    make && test -x CrunchTope
+
+ENV PATH=/home/crunch_user/crunchtope/Source:$PATH OMP_NUM_THREADS=1
 
 WORKDIR /home/crunch_user
-
-# CrunchTope install
-RUN git clone https://github.com/CISteefel/CrunchTope.git crunchtope
-WORKDIR /home/crunch_user/crunchtope/Source
-RUN make
-
-WORKDIR /home/crunch_user
+# The oneAPI runtime must be on the library path when CrunchTope runs.
+ENTRYPOINT ["/bin/bash", "-c", "source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1; exec \"$@\"", "--"]
+CMD ["/bin/bash"]
